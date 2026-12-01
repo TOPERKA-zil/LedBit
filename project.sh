@@ -44,6 +44,18 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    signingConfigs {
+        create("svet") {
+            storeFile = file("svet.p12")
+            storePassword = "svetsvet"
+            keyAlias = "svet"
+            keyPassword = "svetsvet"
+            storeType = "pkcs12"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("svet") }
+    }
 }
 SVET_EOF
 mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
@@ -77,6 +89,7 @@ package com.svet.scenariy
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -107,11 +120,24 @@ class MainActivity : Activity() {
     private var fileCb: ValueCallback<Array<Uri>>? = null
     private var gatt: BluetoothGatt? = null
     private var chr: BluetoothGattCharacteristic? = null
+    private var current: String? = null
     private var scanner: BluetoothLeScanner? = null
     private var scanning = false
+    private var pending: (() -> Unit)? = null
+    private var lastPush = 0L
+    private var saveText: String? = null
+    private val found = LinkedHashMap<String, Pair<String, Int>>()
     private val ui = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("svet", MODE_PRIVATE) }
     private val svcId = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
     private val chrId = UUID.fromString("0000fff3-0000-1000-8000-00805f9b34fb")
+    private val stopper = Runnable { stopScan(true) }
+    private val connWatch = Runnable {
+        if (chr == null) {
+            drop()
+            note("err", "Не удалось подключиться. Подойди ближе и попробуй ещё раз.")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -147,6 +173,19 @@ class MainActivity : Activity() {
             fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             fileCb = null
         }
+        if (requestCode == 2) {
+            val uri = data?.data
+            val t = saveText
+            saveText = null
+            if (resultCode == RESULT_OK && uri != null && t != null) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use { it.write(t.toByteArray(Charsets.UTF_8)) }
+                    note("info", "Сценарий сохранён.")
+                } catch (e: Exception) {
+                    note("err", "Не удалось сохранить файл.")
+                }
+            }
+        }
     }
 
     private fun note(state: String, msg: String) {
@@ -159,81 +198,194 @@ class MainActivity : Activity() {
         else
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
 
-    private fun startConnect() {
+    private fun withPerms(action: () -> Unit) {
         val missing = needed().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) {
+            pending = action
             requestPermissions(missing.toTypedArray(), 7)
             return
         }
-        val adapter = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-        if (adapter == null || !adapter.isEnabled) {
-            note("err", "Включи Bluetooth и нажми ещё раз.")
-            return
+        action()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (requestCode == 7) {
+            val p = pending
+            pending = null
+            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) p?.invoke()
+            else note("err", "Нужно разрешение на Bluetooth.")
         }
-        try { gatt?.close() } catch (e: Exception) {}
+    }
+
+    private fun adapter(): BluetoothAdapter? {
+        val ad = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (ad == null || !ad.isEnabled) {
+            note("err", "Включи Bluetooth и попробуй ещё раз.")
+            return null
+        }
+        return ad
+    }
+
+    private fun drop() {
+        val g = gatt
         gatt = null
         chr = null
-        scanner = adapter.bluetoothLeScanner
-        scanning = true
-        scanner?.startScan(scanCb)
-        ui.postDelayed({
-            if (scanning) {
-                scanning = false
+        ui.removeCallbacks(connWatch)
+        try {
+            g?.disconnect()
+            g?.close()
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun connectTo(mac: String) {
+        withPerms {
+            val ad = adapter() ?: return@withPerms
+            drop()
+            current = mac
+            gatt = ad.getRemoteDevice(mac).connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            ui.postDelayed(connWatch, 10000)
+        }
+    }
+
+    private fun startScan() {
+        withPerms {
+            val ad = adapter() ?: return@withPerms
+            stopScan(false)
+            found.clear()
+            scanner = ad.bluetoothLeScanner
+            scanning = true
+            scanner?.startScan(scanCb)
+            ui.postDelayed(stopper, 12000)
+        }
+    }
+
+    private fun stopScan(final: Boolean) {
+        ui.removeCallbacks(stopper)
+        if (scanning) {
+            scanning = false
+            try {
                 scanner?.stopScan(scanCb)
-                note("err", "Лента не найдена. Закрой wl.smartled и поднеси телефон ближе.")
+            } catch (e: Exception) {
             }
-        }, 15000)
+            if (final) push(true)
+        }
+    }
+
+    private fun push(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastPush < 700) return
+        lastPush = now
+        val json = found.entries.joinToString(",", "[", "]") {
+            "{\"name\":\"" + it.value.first.replace("\"", "").replace("\\", "") +
+                "\",\"mac\":\"" + it.key + "\",\"rssi\":" + it.value.second + "}"
+        }
+        ui.post { web.evaluateJavascript("window.onScan&&window.onScan($json)", null) }
     }
 
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val name = result.device.name ?: return
-            if (!scanning || !(name.startsWith("ELK") || name.startsWith("LEDBLE"))) return
-            scanning = false
-            scanner?.stopScan(this)
-            gatt = result.device.connectGatt(this@MainActivity, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            if (!(name.startsWith("ELK") || name.startsWith("LEDBLE"))) return
+            val mac = result.device.address
+            val isNew = !found.containsKey(mac)
+            found[mac] = Pair(name, result.rssi)
+            push(isNew)
         }
     }
 
     private val gattCb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g !== gatt) return
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 g.discoverServices()
             } else {
-                chr = null
-                g.close()
-                gatt = null
-                note("off", "Лента отключилась. Подключи её ещё раз.")
+                drop()
+                note("off", "Лента отключилась. Нажми «Подключить ленту».")
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             val c = g.getService(svcId)?.getCharacteristic(chrId)
             if (c == null) {
                 note("err", "У ленты не найден канал FFF3.")
                 return
             }
             chr = c
+            ui.removeCallbacks(connWatch)
             note("ok", "")
         }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        if (requestCode == 7) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) startConnect()
-            else note("err", "Нужно разрешение на Bluetooth.")
-        }
-    }
-
     override fun onDestroy() {
-        try { gatt?.close() } catch (e: Exception) {}
+        drop()
         super.onDestroy()
     }
 
     inner class Bridge {
         @JavascriptInterface
+        fun hasSaved(): Boolean = prefs.getString("mac", null) != null
+
+        @JavascriptInterface
         fun connect() {
-            ui.post { startConnect() }
+            ui.post {
+                val mac = prefs.getString("mac", null)
+                if (mac == null) note("err", "Лента ещё не выбрана.") else connectTo(mac)
+            }
+        }
+
+        @JavascriptInterface
+        fun scan() {
+            ui.post { startScan() }
+        }
+
+        @JavascriptInterface
+        fun cancel() {
+            ui.post { stopScan(false) }
+        }
+
+        @JavascriptInterface
+        fun pick(mac: String) {
+            ui.post {
+                stopScan(false)
+                connectTo(mac)
+            }
+        }
+
+        @JavascriptInterface
+        fun keep() {
+            current?.let { prefs.edit().putString("mac", it).apply() }
+        }
+
+        @JavascriptInterface
+        fun forget() {
+            ui.post {
+                prefs.edit().remove("mac").apply()
+                stopScan(false)
+                drop()
+            }
+        }
+
+        @JavascriptInterface
+        fun save(name: String, text: String) {
+            ui.post {
+                saveText = text
+                val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                i.addCategory(Intent.CATEGORY_OPENABLE)
+                i.type = "application/json"
+                i.putExtra(Intent.EXTRA_TITLE, name)
+                try {
+                    startActivityForResult(i, 2)
+                } catch (e: Exception) {
+                    note("err", "Не удалось открыть окно сохранения.")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun disconnect() {
+            ui.post { drop() }
         }
 
         @JavascriptInterface
@@ -289,7 +441,7 @@ summary{cursor:pointer;font-weight:600}
 <main>
 <h1>Свет по сценарию</h1>
 <div id="glow"></div>
-<div class="row"><button id="bt">Подключить ленту</button><button id="pick">Выбрать трек</button><input id="fi" type="file" accept="audio/*" hidden></div>
+<div class="row"><button id="bt">Подключить ленту</button><button id="other" style="display:none">Другая лента</button><button id="pick">Выбрать трек</button><input id="fi" type="file" accept="audio/*" hidden></div>
 <div id="status" role="status" aria-live="polite">Закрой wl.smartled, подключи ленту и выбери трек.</div>
 <div id="wave"><canvas id="cv"></canvas></div>
 <audio id="au" controls preload="auto"></audio>
@@ -310,6 +462,15 @@ summary{cursor:pointer;font-weight:600}
 </details>
 <div class="row"><button id="undo">Отменить последнюю</button><button id="clr">Очистить всё</button><button id="exp">Сохранить файлом</button><button id="imp">Загрузить сценарий</button><input id="ji" type="file" accept=".json,application/json" hidden></div>
 </main>
+<div id="pk" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9;align-items:flex-end">
+ <div class="card" style="width:100%;margin:0;border-radius:20px 20px 0 0;max-height:80vh;overflow:auto;padding-bottom:24px">
+  <b>Выбери свою ленту</b>
+  <div style="color:var(--mute);font-size:14px">Подойди к ленте поближе: нужная будет выше всех, с самым сильным сигналом. Нажми на строку, и лента мигнёт белым.</div>
+  <div id="pl"></div>
+  <div id="pc" style="display:none"><p>Лента мигает белым. Это твоя?</p><div class="row"><button id="pyes">Это моя</button><button id="pno">Не моя</button></div></div>
+  <button id="pcl">Закрыть</button>
+ </div>
+</div>
 <script>
 const $=s=>document.querySelector(s),hex=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)),au=$('#au');
 const PAL=['#ff2d3d','#ff9d00','#2bd96b','#18c8ff','#3d6bff','#d43dff','#ffffff'],PK=100;
@@ -351,7 +512,7 @@ $('#del').onclick=()=>{P=P.filter(p=>p.id!==sel);sel=0;store();syncUI()};
 $('#test').onclick=()=>{testC=hex(B.c);testUntil=performance.now()+700};
 $('#undo').onclick=()=>{if(!P.length)return;const m=Math.max(...P.map(p=>p.id));P=P.filter(p=>p.id!==m);if(sel===m)sel=0;store();syncUI()};
 $('#clr').onclick=()=>{if(P.length&&confirm('Удалить все точки?')){P=[];sel=0;store();syncUI()}};
-$('#exp').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({name:fname,points:P})],{type:'application/json'}));a.download=fname.replace(/\.[^.]+$/,'')+'.svet.json';a.click()};
+$('#exp').onclick=()=>{const data=JSON.stringify({name:fname,points:P}),nm=fname.replace(/\.[^.]+$/,'')+'.svet.json';if(window.Ble&&window.Ble.save){window.Ble.save(nm,data);return}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type:'application/json'}));a.download=nm;a.click()};
 $('#imp').onclick=()=>$('#ji').click();
 $('#ji').onchange=async e=>{try{const j=JSON.parse(await e.target.files[0].text());P=j.points||[];nid=Math.max(0,...P.map(p=>p.id));sel=0;sortP();store();syncUI();status('Сценарий загружен: '+P.length+' точек.')}catch(x){status('Не удалось прочитать файл сценария.')}};
 syncUI();
@@ -420,7 +581,7 @@ function outAt(t){let i=-1;for(let j=0;j<P.length;j++){if(P[j].t<=t)i=j;else bre
 // лента (ELK-BLEDOM: сервис FFF0, запись FFF3)
 function setBt(on){$('#bt').classList.toggle('on',on);$('#bt').textContent=on?'Лента подключена':'Подключить ленту'}
 $('#bt').onclick=async()=>{
- if(window.Ble){nbOk=false;window.Ble.connect();status('Ищу ленту…');return}
+ if(window.Ble){if(window.Ble.hasSaved()){nbOk=false;window.Ble.connect();status('Подключаюсь к сохранённой ленте…')}else openPicker();return}
  if(!navigator.bluetooth){status('Web Bluetooth недоступен. Открой страницу в Chrome на Android.');return}
  try{
   const dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'ELK'},{namePrefix:'LEDBLE'}],optionalServices:[0xfff0]});
@@ -429,11 +590,21 @@ $('#bt').onclick=async()=>{
   chr=await svc.getCharacteristic(0xfff3);setBt(true);status('Лента подключена.');
  }catch(e){status('Не удалось подключиться: '+e.message)}
 };
-let nbOk=false;
-window.onBle=(s,m)=>{if(s==='ok'){nbOk=true;lastSent='';setBt(true);status('Лента подключена.')}else if(s==='off'){nbOk=false;setBt(false);status(m)}else{status(m)}};
+let nbOk=false,blinking=false;
+function blink(){blinking=true;let i=0;const iv=setInterval(()=>{const v=i%2?0:255;window.Ble.send(v,v,v);if(++i>7){clearInterval(iv);window.Ble.send(0,0,0);blinking=false;lastSent=''}},300)}
+function openPicker(){$('#pk').style.display='flex';$('#pc').style.display='none';$('#pl').style.display='block';$('#pl').textContent='Ищу ленты…';window.Ble.scan()}
+window.onScan=a=>{if($('#pc').style.display==='block')return;a.sort((x,y)=>y.rssi-x.rssi);const l=$('#pl');l.textContent=a.length?'':'Пока ничего не найдено…';a.forEach(d=>{const b=document.createElement('button');b.style.cssText='width:100%;margin:4px 0';b.textContent=d.name+' …'+d.mac.slice(-5)+' · '+d.rssi+' дБ';b.onclick=()=>{status('Подключаюсь…');window.Ble.pick(d.mac)};l.appendChild(b)})};
+window.onBle=(s,m)=>{
+ if(s==='ok'){nbOk=true;lastSent='';setBt(true);status('Лента подключена.');if($('#pk').style.display==='flex'){$('#pl').style.display='none';$('#pc').style.display='block';blink()}}
+ else if(s==='off'){nbOk=false;setBt(false);status(m)}
+ else{status(m)}};
+$('#pyes').onclick=()=>{window.Ble.keep();$('#pk').style.display='none';status('Лента запомнена. В следующий раз приложение подключится к ней само.')};
+$('#pno').onclick=()=>{window.Ble.disconnect();nbOk=false;setBt(false);openPicker()};
+$('#pcl').onclick=()=>{window.Ble.cancel();$('#pk').style.display='none'};
+$('#other').onclick=()=>{window.Ble.forget();nbOk=false;setBt(false);openPicker()};
 async function send(r,g2,b){
  const key=r+','+g2+','+b;
- if(window.Ble){if(!nbOk||key===lastSent)return;lastSent=key;window.Ble.send(r,g2,b);return}
+ if(window.Ble){if(!nbOk||blinking||key===lastSent)return;lastSent=key;window.Ble.send(r,g2,b);return}
  if(!chr||busy||key===lastSent)return;
  busy=true;lastSent=key;const pkt=new Uint8Array([0x7e,7,5,3,r,g2,b,0x10,0xef]);
  try{chr.writeValueWithoutResponse?await chr.writeValueWithoutResponse(pkt):await chr.writeValue(pkt)}catch(e){lastSent=''}
@@ -452,9 +623,56 @@ function frame(now){
  $('#glow').style.background=`rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
  send(rgb[0],rgb[1],rgb[2]);
 }
+if(window.Ble){$('#other').style.display='';if(window.Ble.hasSaved()){window.Ble.connect();status('Подключаюсь к сохранённой ленте…')}}
 requestAnimationFrame(frame);
 </script>
 </body>
 </html>
+SVET_EOF
+base64 -d > 'app/svet.p12' <<'SVET_EOF'
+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
+LlTkcjZyR2vyNAIQwgQI5T0PkGODnrUCAggA
 SVET_EOF
 gradle assembleDebug --no-daemon --stacktrace
